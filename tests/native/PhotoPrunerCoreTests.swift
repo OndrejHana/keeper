@@ -1,5 +1,6 @@
 import XCTest
 import Foundation
+import Darwin
 import ImageIO
 import CoreGraphics
 import UniformTypeIdentifiers
@@ -43,6 +44,37 @@ final class PhotoPrunerCoreTests: XCTestCase {
     let again = try KeeperExporter.export(snapshot: snapshot, names: ["One.ORF"], parent: output)
     XCTAssertNotEqual(again.directory, result.directory)
     XCTAssertTrue(FileManager.default.fileExists(atPath: result.directory.path))
+  }
+
+  private func memoryFootprint() throws -> Int64 {
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+    let status = withUnsafeMutablePointer(to: &info) { pointer in
+      pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+        task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+      }
+    }
+    guard status == KERN_SUCCESS else { throw prunerError("Cannot measure memory (\(status)).") }
+    return Int64(info.phys_footprint)
+  }
+
+  // Retaining chunks from either the copy or the verify pass grows memory by
+  // the full 200 MB export, which gets the app killed on large shoots.
+  func testExportMemoryDoesNotGrowWithExportSize() throws {
+    let megabyte: Int64 = 1024 * 1024
+    let names = (1...4).map { "Large\($0).ORF" }
+    for name in names {
+      try autoreleasepool { _ = try fixture(name, data: Data(repeating: 42, count: Int(50 * megabyte))) }
+    }
+    let snapshot = try LibrarySnapshot.scan(source)
+    let baseline = try memoryFootprint()
+    var peak = baseline
+    let result = try KeeperExporter.export(snapshot: snapshot, names: names, parent: output) { _ in
+      if let current = try? self.memoryFootprint() { peak = max(peak, current) }
+    }
+    peak = max(peak, try memoryFootprint())
+    XCTAssertEqual(result.bytes, 200 * megabyte)
+    XCTAssertLessThan((peak - baseline) / megabyte, 64, "Export memory grew by this many MB")
   }
 
   func testRejectsUnsafeNonRawAndEmptySelections() throws {

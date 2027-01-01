@@ -107,10 +107,15 @@ enum KeeperExporter {
         var lastProgress = Date.distantPast
         while true {
           try cancellation.check()
-          guard let chunk = try input.read(upToCount: 1024 * 1024), !chunk.isEmpty else { break }
-          try writer.write(contentsOf: chunk)
-          hash.update(data: chunk)
-          copied += Int64(chunk.count)
+          // The export is one long queue block: without a pool per chunk, every chunk stays in memory until it ends.
+          let count = try autoreleasepool { () throws -> Int in
+            guard let chunk = try input.read(upToCount: 1024 * 1024), !chunk.isEmpty else { return 0 }
+            try writer.write(contentsOf: chunk)
+            hash.update(data: chunk)
+            return chunk.count
+          }
+          if count == 0 { break }
+          copied += Int64(count)
           if Date().timeIntervalSince(lastProgress) > 0.1 {
             progress(copied, "copying")
             lastProgress = Date()
@@ -130,8 +135,12 @@ enum KeeperExporter {
         var actual = SHA256()
         while true {
           try cancellation.check()
-          guard let chunk = try reader.read(upToCount: 1024 * 1024), !chunk.isEmpty else { break }
-          actual.update(data: chunk)
+          let more = try autoreleasepool { () throws -> Bool in
+            guard let chunk = try reader.read(upToCount: 1024 * 1024), !chunk.isEmpty else { return false }
+            actual.update(data: chunk)
+            return true
+          }
+          if !more { break }
         }
         guard actual.finalize() == expected else { throw prunerError("Verification failed for \(file.name).") }
       } catch { copyError = error }
